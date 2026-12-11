@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentação interna
+
+- Piloto de tarefas no terminal com acesso central, wrapper por projeto e consulta do histórico PRC; Linear permanece oficial até o corte coordenado.
+
 ### Added
 - Flask REST API wrapper for CNIS parser (api.py)
 - Three endpoints: /health, /parse, /parse/summary
