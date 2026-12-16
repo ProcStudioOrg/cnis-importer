@@ -5,6 +5,15 @@ TIPO_FILIADO_MAP = {
     "Empregado ou Agente Público": "",
     "Empregado ou Agente": "",
     "Contribuinte Individual": "contribuinte_individual",
+    # Categorias anteriores à Lei 9.876/99, hoje contribuinte individual: o
+    # recolhimento é por conta própria, então o período só conta com a
+    # contribuição paga (mesma leitura do Tramitação Inteligente).
+    "Autônomo": "contribuinte_individual",
+    "Autonomo": "contribuinte_individual",
+    "Empresário / Empregador": "contribuinte_individual",
+    "Empresário": "contribuinte_individual",
+    # Contribuinte em dobro (quem saiu do emprego e seguiu pagando, até 1991).
+    "Contribuinte em Dobro": "contribuinte_individual",
     "Facultativo": "facultativo",
     "Segurado Especial": "ruralSeguradoEspecial",
 }

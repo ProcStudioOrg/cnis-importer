@@ -4,6 +4,7 @@ Robust text-based parsing with proper handling of all employment types
 """
 
 import pdfplumber
+import collections
 import re
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -92,6 +93,79 @@ def _merge_indicadores(atual: str, novo: str) -> str:
     return ' '.join(toks)
 
 
+# CNIS antigos saem do pdfplumber com a letra acentuada trocada por U+FFFD
+# ("Aut\ufffdnomo", "P\ufffdblico", "Dom\ufffdstico"). As palavras do próprio
+# layout que o parser usa como âncora são restauradas; nomes de pessoa e de
+# empresa ficam como vieram (não dá para adivinhar a letra).
+_FFFD_PALAVRAS = (
+    'Autônomo', 'AUTÔNOMO', 'Público', 'Doméstico', 'DOMÉSTICO', 'Empresário', 'EMPRESÁRIO',
+    'Benefício', 'Espécie', 'Situação', 'Remunerações', 'Contribuições', 'Competência',
+    'Remuneração', 'Contribuição', 'Salário', 'Início', 'Últ.', 'Código', 'Vínculo', 'Matrícula',
+    'Relações', 'Previdenciárias', 'Previdenciário', 'Página', 'Informações', 'mãe',
+)
+_FFFD_RE = [(re.compile(r'(?<!\w)' + ''.join(
+    '[' + re.escape(c) + '\ufffd]' if not c.isascii() else re.escape(c) for c in w) + r'(?!\w)'), w)
+    for w in _FFFD_PALAVRAS]
+
+
+def _repara_fffd(texto: str) -> str:
+    if '\ufffd' not in texto:
+        return texto
+    for rx, palavra in _FFFD_RE:
+        texto = rx.sub(palavra, texto)
+    return texto
+
+
+_MOBILIA_DE_PAGINA = (
+    'CPF:', 'Nome:', 'NIT:', 'Nome da mãe', 'Data de nascimento', 'Cadastro Nacional',
+    'Extrato Previdenciário', 'Relações Previdenciárias', 'Identificação do Filiado',
+    'O INSS poderá', 'Página ', 'Valores Consolidados',
+)
+
+
+# Famílias de cabeçalho de tabela conhecidas (levantadas em 370 CNIS reais de
+# 2018 a 2026, ver agents/rationals/2026-12-15-validacao-tramitacao.md). O INSS
+# não versiona o layout de forma visível; a combinação de famílias presentes é
+# a "versão" que dá para observar. Cabeçalho fora desta lista = layout novo,
+# PDF escaneado (OCR) ou outro documento: o ProcStudio monitora isso.
+_LAYOUT_FAMILIAS = (
+    ('vinculo:cod_emp+matricula', r'^Seq\. NIT Código Emp\. Origem do Vínculo Trabalhador Vínculo Data Início Data Fim Últ\. Remun\.$'),
+    ('vinculo:datas_antes_do_tipo', r'^Seq\. NIT Código Emp\. Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Últ\. Remun\. Indicadores$'),
+    ('vinculo:cnpj_cei_cpf', r'^Seq\. NIT CNPJ/CEI/CPF Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Últ\. Remun\. Indicadores$'),
+    ('vinculo:cod_emp_nb', r'^Seq\. NIT Código Emp\./NB Origem do Vínculo Vínculo Trabalhador Data Início Data Fim Últ\. Remun\. Indicadores$'),
+    ('beneficio', r'^Seq\. NIT NB Origem do Vínculo Espécie Data Início Data Fim Situação$'),
+    ('recolhimento:tipo_antes_das_datas', r'^Seq\. NIT Origem do Vínculo Tipo Filiado no Vínculo Data Início Data Fim Indicadores$'),
+    ('recolhimento:datas_antes_do_tipo', r'^Seq\. NIT Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Indicadores$'),
+    ('remuneracao:colunas', r'^(Competência Remuneração Indicadores ?)+$'),
+    ('contribuicao:colunas', r'^(Competência Data Pgto\. Contribuição Salário Contribuição Indicadores ?)+$'),
+    ('ci:contratante', r'^Competência Contrat(\.|\./Cooperat\.) Estabelecimento Tomador Forma Prestação Serviço Remuneração( Indicadores)?$'),
+    ('_matricula', r'^Matrícula do Tipo Filiado no$'),
+    ('_legenda', r'^Competência pode ser passível de complementação,$'),
+)
+_LAYOUT_RE = [(nome, re.compile(rx)) for nome, rx in _LAYOUT_FAMILIAS]
+_VALOR_US_RE = re.compile(r'(?<![\d/])\d{2}/\d{4} \d{1,3}(?:,\d{3})*\.\d{2}(?![\d,])')
+
+
+def _layout_do_texto(linhas: List[str]) -> Dict:
+    """Classifica os cabeçalhos de tabela ("Seq. ...", "Competência ...")."""
+    familias, desconhecidos = set(), []
+    for bruta in linhas:
+        linha = re.sub(r'\s+', ' ', bruta.strip())
+        if not (linha.startswith('Seq.') or linha.startswith('Competência') or linha.startswith('Matrícula do')):
+            continue
+        nome = next((n for n, rx in _LAYOUT_RE if rx.match(linha)), None)
+        if nome is None:
+            if linha not in desconhecidos:
+                desconhecidos.append(linha[:160])
+        elif not nome.startswith('_'):
+            familias.add(nome)
+    # Número no formato americano ("01/2010 1,187.72"): o leitor aceita, mas
+    # o alerta de deriva precisa ver que o PDF não é o padrão do INSS.
+    if any(_VALOR_US_RE.search(linha) for linha in linhas):
+        familias.add('valores:formato_us')
+    return {'familias': sorted(familias), 'cabecalhos_desconhecidos': desconhecidos[:20]}
+
+
 class CNISParserFinal:
     def __init__(self, pdf_path: str, debug: bool = False):
         self.pdf_path = Path(pdf_path)
@@ -110,12 +184,16 @@ class CNISParserFinal:
                 # Normaliza acentos (NFC): alguns PDFs trazem ô/ã como caractere
                 # base + marca combinante, o que quebra comparações ("Autônomo").
                 t = unicodedata.normalize('NFC', t)
+                t = _repara_fffd(t)
                 pages_text.append(t)
                 full_text += t + "\n"
 
             self.parse_validation = self._validate_page_completeness(pages_text)
             self._extract_personal_info(full_text)
             self._extract_employment_relationships(full_text)
+            self._remove_vinculo_repetido_na_quebra()
+            self.parse_validation['layout'] = _layout_do_texto(full_text.split('\n'))
+            self._valida_sequencia_de_vinculos()
 
             # Segunda passada, por coordenadas: células de "Indicadores" que
             # quebram em duas linhas visuais saem do extract_text() como
@@ -151,6 +229,39 @@ class CNISParserFinal:
             'employment_relationships': self.employment_relationships,
             'parse_validation': getattr(self, 'parse_validation', None),
         }
+
+    def _remove_vinculo_repetido_na_quebra(self) -> None:
+        """O INSS reimprime a linha do vínculo no topo da página seguinte
+        quando ela cai no pé da anterior (visto num benefício INDEFERIDO sem
+        datas). Duas entradas seguidas com o mesmo Seq. e o mesmo cabeçalho são
+        uma só: a repetida sairia como vínculo extra na planilha."""
+        def cabecalho(e):
+            return {k: v for k, v in e.get('Data', {}).items() if k != 'Indicadores'}
+        unicos = []
+        for e in self.employment_relationships:
+            ant = unicos[-1] if unicos else None
+            if ant and ant.get('sequence') == e.get('sequence') and cabecalho(ant) == cabecalho(e):
+                ant['Remuneracoes'] = ant.get('Remuneracoes', []) + e.get('Remuneracoes', [])
+                ind = e['Data'].get('Indicadores')
+                if ind:
+                    ant['Data']['Indicadores'] = _merge_indicadores(ant['Data'].get('Indicadores', ''), ind)
+                continue
+            unicos.append(e)
+        self.employment_relationships = unicos
+
+    def _valida_sequencia_de_vinculos(self) -> None:
+        """O CNIS numera os vínculos 1..N sem buraco. Seq. que falta na saída
+        é uma linha que o parser não reconheceu (layout novo, linha quebrada):
+        o vínculo e as remunerações dele sumiriam do cálculo sem erro."""
+        seqs = sorted({e.get('sequence') for e in self.employment_relationships if e.get('sequence')})
+        faltando = [n for n in range(1, seqs[-1] + 1) if n not in set(seqs)] if seqs else []
+        self.parse_validation['seq_faltando'] = faltando
+        if faltando:
+            self.parse_validation['complete'] = False
+            self.parse_validation['warnings'].append(
+                f"Os vínculos de número {faltando} do CNIS não foram reconhecidos; "
+                f"confira o extrato, eles não entraram na planilha."
+            )
 
     def _validate_page_completeness(self, pages_text: List[str]) -> Dict:
         """
@@ -273,10 +384,13 @@ class CNISParserFinal:
         for j in range(idx - 1, max(-1, idx - 40), -1):
             ln = lines[j]
             if 'Seq.' in ln and 'NIT' in ln:
-                if 'Espécie' in ln or 'Situação' in ln:
-                    return True
-                if 'Código Emp' in ln or 'Últ. Remun' in ln or 'Matrícula' in ln:
-                    return False
+                # O cabeçalho mais próximo decide. Há três: benefício
+                # (Espécie/Situação), vínculo de emprego (Código Emp./Últ.
+                # Remun.) e recolhimento ("Origem do Vínculo / Tipo Filiado
+                # no Vínculo / ... / Indicadores", sem Código Emp.). Seguir
+                # procurando para trás num cabeçalho de recolhimento achava o
+                # cabeçalho de benefício anterior e virava benefício.
+                return 'Espécie' in ln or 'Situação' in ln
         return False
 
     # Known INSS benefit statuses. Expand as new ones are observed.
@@ -407,8 +521,10 @@ class CNISParserFinal:
                     codigo_emp = 'Indeterminado'
                 parts = parts[1:]
 
+
             # Known employment type keywords
-            TIPO_KEYWORDS = ['Empregado', 'Contribuinte', 'Facultativo', 'Segurado', 'Autônomo', 'Autonomo']
+            TIPO_KEYWORDS = ['Empregado', 'Contribuinte', 'Facultativo', 'Segurado', 'Autônomo', 'Autonomo',
+                             'Empresário', 'Trabalhador']
 
             tipo_found_at = None
             for idx, part in enumerate(parts):
@@ -433,22 +549,29 @@ class CNISParserFinal:
                     else:
                         origem_vinculo.append(part)
 
-                # Collect type words (stop at dates)
+                # Collect type words (stop at the first date or indicator
+                # AFTER the type starts). No layout 2019-2021 as datas vêm
+                # antes do tipo ("... 01/04/2003 31/12/2017 Contribuinte
+                # Individual"): parar em `data_inicio` já preenchida perdia o
+                # tipo inteiro.
                 tipo_parts = []
+                tipo_aberto = True
                 remaining_parts = parts[tipo_found_at:]
                 for part in remaining_parts:
                     if re.match(r'\d{2}/\d{2}/\d{4}', part):
+                        tipo_aberto = False
                         if not data_inicio:
                             data_inicio = part
                         elif not data_fim:
                             data_fim = part
                     elif re.match(r'\d{2}/\d{4}$', part):
+                        tipo_aberto = False
                         ultima_remu = part
-                    elif not data_inicio:
-                        # Still collecting type before any date appears
-                        tipo_parts.append(part)
                     elif _eh_indicador(part.strip('.,;')):
+                        tipo_aberto = False
                         indicadores = _merge_indicadores(indicadores, part.strip('.,;'))
+                    elif tipo_aberto and part != '*':
+                        tipo_parts.append(part)
 
                 tipo_filiado = ' '.join(tipo_parts)
             else:
@@ -506,6 +629,13 @@ class CNISParserFinal:
                         tipo_filiado = tipo_filiado + ' Individual'
                     elif next_line.startswith('Matrícula'):
                         pass  # Skip matrícula header line
+                    elif rest_of_line.rstrip().endswith(',') and next_line.split() and all(
+                            _eh_indicador(t.strip(',;')) for t in next_line.split()):
+                        # Célula "Indicadores" do cabeçalho quebrada em 2 linhas
+                        # ("PEXT, PADM-EMPR," / "PRES-EMPR"): antes a segunda
+                        # linha entrava no nome do empregador.
+                        indicadores = _merge_indicadores(
+                            indicadores, ' '.join(t.strip(',;') for t in next_line.split()))
                     elif next_line.startswith('Indicadores:'):
                         ind_match = re.search(r'Indicadores:\s*(.+)', next_line)
                         if ind_match:
@@ -556,6 +686,15 @@ class CNISParserFinal:
                 if first_half and second_half.startswith(first_half[:min(15, len(first_half))]):
                     origem_str = first_half
 
+            # CNIS antigos (2019-2021) deixam a coluna "Tipo Filiado no Vínculo"
+            # em branco e dizem a categoria só na Origem ("AUTÔNOMO"). Sem tipo
+            # a planilha trataria como empregado, que não exige recolhimento
+            # pago: errado para autônomo. O Tramitação infere do mesmo jeito.
+            tipo_inferido = False
+            if not tipo_filiado:
+                tipo_filiado = self._tipo_pela_origem(origem_str, codigo_emp)
+                tipo_inferido = bool(tipo_filiado)
+
             # If no Fim date but we have Ultima_Remu (MM/YYYY), derive Fim as last day of that month
             if not data_fim and ultima_remu and re.match(r'\d{2}/\d{4}', ultima_remu):
                 try:
@@ -581,6 +720,7 @@ class CNISParserFinal:
                     'Fim': data_fim,
                     'Ultima_Remu': ultima_remu,
                     'Indicadores': indicadores,
+                    'Tipo_Inferido': tipo_inferido,
                     'Is_Beneficio': False,
                     'NB': '',
                     'Especie': '',
@@ -594,6 +734,31 @@ class CNISParserFinal:
                 print(f"[ERROR] Failed to parse employment header: {e}")
             return None
     
+    _TIPO_PELA_ORIGEM = {
+        'AUTONOMO': 'Autônomo',
+        'EMPRESARIO / EMPREGADOR': 'Empresário / Empregador',
+        'EMPRESARIO': 'Empresário / Empregador',
+        'CONTRIBUINTE INDIVIDUAL': 'Contribuinte Individual',
+        'FACULTATIVO': 'Facultativo',
+        'SEGURADO ESPECIAL': 'Segurado Especial',
+    }
+
+    @classmethod
+    def _tipo_pela_origem(cls, origem: str, codigo_emp: str) -> str:
+        chave = ''.join(c for c in unicodedata.normalize('NFD', origem or '')
+                        if unicodedata.category(c) != 'Mn').upper().strip()
+        if chave in cls._TIPO_PELA_ORIGEM:
+            return cls._TIPO_PELA_ORIGEM[chave]
+        # Prestador de serviço a empresa/cooperativa (a empresa recolhe por
+        # GFIP) e carnê sem categoria impressa: contribuinte individual.
+        if chave.endswith('CONTRATANTES/COOPERATIVAS') or chave == 'RECOLHIMENTO':
+            return 'Contribuinte Individual'
+        # Linha da tabela de vínculos com empregador identificado (CNPJ/CEI):
+        # é emprego.
+        if re.match(r'^[\d\./\-]{8,}$', codigo_emp or ''):
+            return 'Empregado'
+        return ''
+
     def _parse_remuneracoes_after_header(self, employment: Dict, lines: List[str], 
                                          start_idx: int) -> int:
         i = start_idx
@@ -656,8 +821,17 @@ class CNISParserFinal:
         comp_re = re.compile(r'^\d{2}/\d{4}$')
         frag_re = re.compile(r'^[A-Z][A-Z0-9\-,()]*,?$')
         nit_re = re.compile(r'^\d{3}\.\d{5}\.\d{2}-\d$')
-        seq_map = {}  # (seq, competencia) -> 'IND1 IND2'
+        # (seq, competencia, valor) -> 'IND1 IND2'. O valor entra na chave
+        # porque uma competência pode ter duas linhas (ex.: salário + parcela
+        # de acordo coletivo com IREM-ACD): sem ele o indicador de uma linha
+        # vazava para a outra.
+        seq_map = {}
         state = {'seq': None}
+        # n-ésima linha com a mesma (seq, competência, valor): no quadro de
+        # contratantes do contribuinte individual a mesma competência repete
+        # com o mesmo valor para tomadores diferentes, e o indicador de uma
+        # linha (ex.: PREM-EXT) vazava para todas.
+        ocorrencias = collections.Counter()
         # Cabeçalhos de vínculo quebram em linhas visuais imprevisíveis, então
         # o número do Seq. não é confiável por coordenadas. Em vez disso, cada
         # palavra com formato de NIT marca um novo vínculo: a k-ésima
@@ -678,29 +852,80 @@ class CNISParserFinal:
         # ind_x[g] = x0 do header "Indicadores". A banda de indicadores do
         # grupo g vai de ind_x[g] até comp_x[g+1] (ou a borda da página).
         comp_xs, ind_bands = [], []
-        anchors = []  # (top, grupo, competencia)
+        anchors = []  # (top, grupo, competencia, valor, n-ésima ocorrência)
         frags = []    # (top, grupo, x0, texto)
 
-        def flush():
-            """Atribui cada fragmento à competência mais próxima (mesma banda)
-            e grava os tokens validados no mapa (seq, competência)."""
-            por_anchor = {}
-            for ftop, fgrupo, fx0, ftext in frags:
+        def flush(fim_de_pagina=False):
+            """Remonta as células de Indicadores de cada banda e atribui cada
+            uma à competência que ela cobre verticalmente.
+
+            Uma célula quebrada em N linhas visuais termina na linha que NÃO
+            acaba em '-' ou ',' ("ICOMPL-VR-SM-" / "EC103, IVLR-" /
+            "DARF-LIMITADO"). Remontar a célula antes de atribuir importa
+            porque o alinhamento vertical varia: há células centradas na linha
+            da competência e células alinhadas pelo topo; atribuir fragmento
+            por fragmento à competência mais próxima mandava a 3a linha de uma
+            célula alinhada pelo topo para a competência de baixo."""
+            linhas_por_banda = {}
+            for ftop, fgrupo, fx0, ftext in sorted(frags):
+                ls = linhas_por_banda.setdefault(fgrupo, [])
+                if ls and abs(ls[-1][0] - ftop) <= 1.5:
+                    ls[-1][1].append((fx0, ftext))
+                else:
+                    ls.append([ftop, [(fx0, ftext)]])
+            # Só consome a pendência quando há fragmentos (um flush vazio, ex.
+            # no cabeçalho repetido da página nova, não pode descartá-la).
+            pendentes = state.pop('pendentes', {}) if frags else {}
+            for fgrupo, ls in linhas_por_banda.items():
                 candidatos = [a for a in anchors if a[1] == fgrupo]
+                celulas = []  # [top_inicial, top_final, [textos]]
+                for ltop, partes in ls:
+                    texto_linha = ' '.join(t for _, t in sorted(partes))
+                    if (celulas and texto_linha and celulas[-1][2][-1].endswith(('-', ','))
+                            and ltop - celulas[-1][1] <= 14):
+                        celulas[-1][1] = ltop
+                        celulas[-1][2].append(texto_linha)
+                    else:
+                        celulas.append([ltop, ltop, [texto_linha]])
+                # Célula que a quebra de página cortou ("PSC-MEN-SM-" no pé
+                # da página, "EC103" no topo da seguinte): o começo desta
+                # página, antes de qualquer competência, completa a pendente.
+                # Texto do cabeçalho da página que escapou da mobília (o
+                # "INSS" do logotipo) não continua indicador: continuação tem
+                # hífen ou dígito no primeiro termo ("EC103", "IREC-MEI").
+                if fgrupo in pendentes:
+                    while celulas and not re.match(r'^[A-Z]*[\d-]', celulas[0][2][0]):
+                        celulas.pop(0)
+                if fgrupo in pendentes and celulas and (
+                        not candidatos or celulas[0][1] < min(a[0] for a in candidatos) - 2):
+                    chave, texto_ant = pendentes.pop(fgrupo)
+                    _, _, textos0 = celulas.pop(0)
+                    texto = re.sub(r'-\s+', '-', texto_ant + ' ' + ' '.join(textos0))
+                    tokens = _coleta_indicadores(re.split(r'[,\s]+', texto))
+                    if tokens:
+                        seq_map[chave] = _merge_indicadores(seq_map.get(chave, ''), tokens)
                 if not candidatos:
                     continue
-                alvo = min(candidatos, key=lambda a: abs(a[0] - ftop))
-                if abs(alvo[0] - ftop) > 14:  # longe demais de qualquer linha
-                    continue
-                por_anchor.setdefault(alvo, []).append((ftop, fx0, ftext))
-            for (_, _, comp), fs in por_anchor.items():
-                texto = ' '.join(t for _, _, t in sorted(fs))
-                # rejunta código quebrado no wrap: "PSC-MEN-SM- EC103"
-                texto = re.sub(r'-\s+', '-', texto)
-                tokens = _coleta_indicadores(re.split(r'[,\s]+', texto))
-                if tokens and state['seq'] is not None:
-                    key = (state['seq'], comp)
-                    seq_map[key] = _merge_indicadores(seq_map.get(key, ''), tokens)
+                for c_ini, c_fim, textos in celulas:
+                    def dist(a):
+                        if c_ini - 2 <= a[0] <= c_fim + 2:
+                            return 0.0
+                        return min(abs(a[0] - c_ini), abs(a[0] - c_fim))
+                    centro = (c_ini + c_fim) / 2
+                    alvo = min(candidatos, key=lambda a: (dist(a), abs(a[0] - centro)))
+                    if dist(alvo) > 14:  # longe demais de qualquer linha
+                        continue
+                    texto = ' '.join(textos)
+                    # rejunta código quebrado no wrap: "PSC-MEN-SM- EC103"
+                    texto = re.sub(r'-\s+', '-', texto)
+                    tokens = _coleta_indicadores(re.split(r'[,\s]+', texto))
+                    if state['seq'] is None:
+                        continue
+                    key = (state['seq'], alvo[2], alvo[3], alvo[4])
+                    if tokens:
+                        seq_map[key] = _merge_indicadores(seq_map.get(key, ''), tokens)
+                    if fim_de_pagina and textos[-1].endswith(('-', ',')) and (c_ini, c_fim, textos) == tuple(celulas[-1]):
+                        state.setdefault('pendentes', {})[fgrupo] = (key, ' '.join(textos))
             anchors.clear()
             frags.clear()
 
@@ -725,10 +950,19 @@ class CNISParserFinal:
                 else:
                     vlines.append([w['top'], [w]])
 
+            no_rodape = False
             for top, ws in vlines:
                 ws.sort(key=lambda w: w['x0'])
                 texts = [w['text'] for w in ws]
                 line_txt = ' '.join(texts)
+                # Do rodapé ("O INSS poderá rever...", "...art.29 da EC
+                # 103/2019") até o fim da página não há dado: um "EC" solto
+                # ali virava a última célula da página e escondia a célula
+                # cortada pela quebra.
+                if line_txt.startswith('O INSS poderá'):
+                    no_rodape = True
+                if no_rodape:
+                    continue
 
                 if 'CPF:' not in line_txt:
                     nit_w = next((w for w in ws if nit_re.match(w['text'])), None)
@@ -758,28 +992,65 @@ class CNISParserFinal:
 
                 if not ind_bands or state['seq'] is None:
                     continue
+                # Cabeçalho/rodapé repetido em cada página: o nome do segurado
+                # é MAIÚSCULO e cai na banda de indicadores (vazava para a
+                # célula pendente da quebra de página: "PSC-MEN-SM-<SOBRENOME>").
+                if any(m in line_txt for m in _MOBILIA_DE_PAGINA):
+                    continue
 
-                for w in ws:
+                for wi, w in enumerate(ws):
                     if comp_re.match(w['text']):
                         g = grupo_da_competencia(w['x0'])
                         if g is not None:
-                            anchors.append((top, g, w['text']))
+                            # Valor da linha = primeira palavra numérica à
+                            # direita da competência (Remuneração; nas tabelas
+                            # de recolhimento vem Data Pgto. antes e o valor é
+                            # o último antes do próximo campo, ver _valor_da_linha).
+                            valor = self._valor_da_linha(ws[wi + 1:])
+                            n = ocorrencias[(state['seq'], w['text'], valor)]
+                            ocorrencias[(state['seq'], w['text'], valor)] += 1
+                            anchors.append((top, g, w['text'], valor, n))
                     elif frag_re.match(w['text']):
                         g = next((gi for gi, (x0, x1) in enumerate(ind_bands)
                                   if x0 <= w['x0'] < x1), None)
                         if g is not None:
                             frags.append((top, g, w['x0'], w['text']))
-            flush()
+            flush(fim_de_pagina=True)
 
         if not seq_map:
             return
         for emp in self.employment_relationships:
             seq = emp.get('sequence')
+            vistas = collections.Counter()
             for remu in emp.get('Remuneracoes', []):
-                extra = seq_map.get((seq, remu.get('Competencia')))
+                base = (seq, remu.get('Competencia'), remu.get('Remuneracao'))
+                n = vistas[base]
+                vistas[base] += 1
+                extra = seq_map.get(base + (n,))
                 if extra:
                     remu['Indicadores'] = _merge_indicadores(
                         remu.get('Indicadores', ''), extra)
+            for base, total in vistas.items():
+                if total > 1 and ocorrencias[base] != total:
+                    # Linhas repetidas que as duas passadas contaram diferente:
+                    # o indicador pode ter ido para a linha errada.
+                    self.parse_validation.setdefault('warnings', []).append(
+                        f"Competência {base[1]} do vínculo {seq} aparece {total} vezes com o mesmo valor; "
+                        f"confira os indicadores dessas linhas no extrato.")
+                    self.parse_validation['linhas_repetidas_divergentes'] = \
+                        self.parse_validation.get('linhas_repetidas_divergentes', 0) + 1
+
+    def _valor_da_linha(self, ws_direita) -> Optional[float]:
+        """Remuneração (ou Salário Contribuição) da célula que começa numa
+        competência: o último valor monetário antes da próxima competência."""
+        valor = None
+        for w in ws_direita:
+            t = w['text']
+            if re.match(r'^\d{2}/\d{4}$', t):
+                break
+            if _eh_valor(t) and not _DATA_RE.match(t):
+                valor = self._parse_currency(t)
+        return valor
 
     def _parse_regular_remuneracoes(self, employment: Dict, lines: List[str], start_idx: int) -> int:
         i = start_idx + 1
@@ -970,7 +1241,15 @@ class CNISParserFinal:
         if not value:
             return None
         try:
-            cleaned = str(value).strip().replace('.', '').replace(',', '.')
+            texto = str(value).strip()
+            # CNIS salvo de navegador em inglês sai com número americano
+            # ("1,187.72", "408.40"). Valor do CNIS sempre tem centavos: o
+            # último separador seguido de 2 dígitos é o decimal. "1.187,72" e
+            # "1.187" (milhar sem centavos) continuam no formato brasileiro.
+            if texto.rfind('.') > texto.rfind(',') and re.search(r'\.\d{2}$', texto):
+                cleaned = texto.replace(',', '')
+            else:
+                cleaned = texto.replace('.', '').replace(',', '.')
             return float(cleaned)
         except:
             return None
