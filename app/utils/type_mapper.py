@@ -12,6 +12,8 @@ TIPO_FILIADO_MAP = {
     "Autonomo": "contribuinte_individual",
     "Empresário / Empregador": "contribuinte_individual",
     "Empresário": "contribuinte_individual",
+    # Contribuinte em dobro (quem saiu do emprego e seguiu pagando, até 1991).
+    "Contribuinte em Dobro": "contribuinte_individual",
     "Facultativo": "facultativo",
     "Segurado Especial": "ruralSeguradoEspecial",
 }

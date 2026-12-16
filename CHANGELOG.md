@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Indicador não vaza para a linha vizinha da mesma competência; células de indicador em várias linhas e cortadas pela quebra de página são reconstruídas (sem pegar cabeçalho/rodapé da página).
 - PDF com caractere corrompido (U+FFFD) no layout: Autônomo, Empresário, Benefício etc. voltam a ser reconhecidos.
 - Autônomo, Empresário / Empregador e Trabalhador Avulso ganham tipo.
-- Vínculo sem "Tipo Filiado" (layout 2019–2021): tipo inferido da Origem, com `Tipo_Inferido=true`.
+- Layout 2019–2021: o tipo do vínculo (impresso depois das datas) volta a ser lido; só a coluna de fato vazia é inferida da Origem, com `Tipo_Inferido=true`.
+- Valores em formato americano ("1,187.72") lidos certo; vínculo reimpresso no topo da página não duplica; indicador do cabeçalho quebrado em 2 linhas não vai para o nome do empregador; indicador de um tomador não é copiado para outro com a mesma competência e valor; "Contribuinte em Dobro" mapeado.
 
 ### Added
 - `cnisValidacao.layout` (famílias de layout reconhecidas e cabeçalhos desconhecidos) e `seq_faltando` (lacuna na numeração dos vínculos marca o parse como incompleto).

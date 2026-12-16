@@ -149,6 +149,9 @@ o resto do ecossistema ProcStudio já faz (`secure_compare` no padrão DJEN).
 - **Extrato simplificado** ("Relações Previdenciárias" sem remunerações): recusamos com
   `UnsupportedCnisError`; o Tramitação lê os vínculos (datas, sem remuneração). 5 dos 370 CNIS do
   escritório. Decisão do Bruno: ler os vínculos ou continuar pedindo o extrato completo.
+- **"Relações Previdenciárias - Portal CNIS" digitalizado** (1 caso, 2017): `_check_cnis_variant`
+  trata como simplificado pelo título; o Tramitação lê 137 remunerações dele (camada OCR). O texto
+  OCR é ruim; ler exigiria cuidado com valor errado.
 - **PDF digitalizado / OCR e "Valores Consolidados"**: o Tramitação recusa; nós aceitamos e lemos o
   que der. Com `seq_faltando`, OCR com vínculo perdido já volta `complete=false`, mas valor lido
   errado pelo OCR não é detectado.

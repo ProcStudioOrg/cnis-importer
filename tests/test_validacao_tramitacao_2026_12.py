@@ -9,7 +9,7 @@ O caso real de cada teste está descrito em agents/rationals/
 
 from app.services.planilha_transformer import transform_to_planilha
 from app.utils.type_mapper import map_tipo_filiado
-from cnis_parser_final import CNISParserFinal, _repara_fffd
+from cnis_parser_final import CNISParserFinal, _layout_do_texto, _repara_fffd
 
 NIT = "100.00000.00-1"
 
@@ -85,6 +85,7 @@ def test_autonomo_empresario_e_avulso_tem_tipo():
 def test_autonomo_e_empresario_contam_como_contribuinte_individual():
     assert map_tipo_filiado("Autônomo") == "contribuinte_individual"
     assert map_tipo_filiado("Empresário / Empregador") == "contribuinte_individual"
+    assert map_tipo_filiado("Contribuinte em Dobro") == "contribuinte_individual"
     assert map_tipo_filiado("Empregado Doméstico") == ""
 
 
@@ -211,3 +212,81 @@ def test_tipo_em_branco_e_inferido_pela_origem():
     assert map_tipo_filiado(emps[2]["Tipo_Filiado_Vinculo"]) == "contribuinte_individual"
     assert emps[6]["Tipo_Filiado_Vinculo"] == "Contribuinte Individual"
     assert emps[7]["Tipo_Filiado_Vinculo"] == "Contribuinte Individual"
+
+
+def test_tipo_depois_das_datas_layout_2019_2021():
+    # O tipo vem depois das datas; antes, o parser só juntava palavras do tipo
+    # enquanto não houvesse data e perdia o tipo inteiro.
+    linhas = [
+        "Seq. NIT Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Indicadores",
+        f"10 {NIT} RECOLHIMENTO 01/10/1999 31/10/1999 Empregado Doméstico",
+        "Contribuições",
+        "Seq. NIT Código Emp. Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Últ. Remun. Indicadores",
+        f"15 {NIT} 00.000.000/0001-91 EMPRESA FICTICIA LTDA 01/04/2003 31/12/2017 Contribuinte Individual",
+        "Remunerações",
+        "Seq. NIT Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Indicadores",
+        f"16 {NIT} FULANO FICTICIO 31/12/2007 Segurado Especial ISE-CVU *",
+        "Seq. NIT Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Indicadores",
+        f"17 {NIT} FACULTATIVO 01/01/2019 31/12/2019 Facultativo",
+        "Contribuições",
+    ]
+    emps = {e["sequence"]: e["Data"] for e in _parse_texto(linhas)}
+    assert emps[10]["Tipo_Filiado_Vinculo"] == "Empregado Doméstico"
+    assert (emps[15]["Tipo_Filiado_Vinculo"], emps[15]["Tipo_Inferido"]) == ("Contribuinte Individual", False)
+    assert emps[16]["Tipo_Filiado_Vinculo"] == "Segurado Especial"
+    assert "ISE-CVU" in emps[16]["Indicadores"]
+    assert emps[17]["Tipo_Filiado_Vinculo"] == "Facultativo"
+
+
+def test_valor_em_formato_americano():
+    p = CNISParserFinal.__new__(CNISParserFinal)
+    assert p._parse_currency("1,187.72") == 1187.72
+    assert p._parse_currency("408.40") == 408.40
+    assert p._parse_currency("1.187,72") == 1187.72
+    assert p._parse_currency("408,40") == 408.40
+    assert p._parse_currency("1.187") == 1187.0
+    assert "valores:formato_us" in _layout_do_texto(["01/2010 1,187.72 02/2010 1,187.72"])["familias"]
+    assert "valores:formato_us" not in _layout_do_texto(["01/2010 1.187,72 02/2010 408,40"])["familias"]
+
+
+def test_vinculo_reimpresso_no_topo_da_pagina_nao_duplica():
+    p = CNISParserFinal.__new__(CNISParserFinal)
+    beneficio = {"Is_Beneficio": True, "NB": "0000000000", "Especie": "42", "Situacao": "INDEFERIDO"}
+    p.employment_relationships = [
+        {"sequence": 17, "Data": {"Inicio": "01/11/2021"}, "Remuneracoes": [{"Competencia": "11/2022"}]},
+        {"sequence": 18, "Data": dict(beneficio), "Remuneracoes": []},
+        {"sequence": 18, "Data": dict(beneficio), "Remuneracoes": []},
+    ]
+    p._remove_vinculo_repetido_na_quebra()
+    assert [e["sequence"] for e in p.employment_relationships] == [17, 18]
+    # Seq. igual com cabeçalho diferente não é repetição: fica (e o alerta de layout aparece)
+    p.employment_relationships.append({"sequence": 18, "Data": {"Inicio": "01/01/2023"}, "Remuneracoes": []})
+    p._remove_vinculo_repetido_na_quebra()
+    assert len(p.employment_relationships) == 3
+
+
+def test_indicadores_do_cabecalho_quebrados_em_duas_linhas():
+    linhas = [
+        "Seq. NIT Código Emp. Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Últ. Remun. Indicadores",
+        f"2 {NIT} 00.000.000/0001-91 EMPRESA FICTICIA LTDA 30/09/1988 09/07/1992 Empregado PEXT, PADM-EMPR,",
+        "PRES-EMPR",
+        "Remunerações",
+    ]
+    d = _parse_texto(linhas)[0]["Data"]
+    assert set(d["Indicadores"].replace(",", " ").split()) == {"PEXT", "PADM-EMPR", "PRES-EMPR"}
+    assert d["Origem_Vinculo"] == "EMPRESA FICTICIA LTDA"
+
+
+def test_mesma_competencia_e_valor_em_linhas_diferentes():
+    # Quadro de contratantes: 01/2004 com R$ 240,00 para dois tomadores;
+    # só a segunda linha tem PREM-EXT. Com a chave (seq, competência, valor)
+    # o indicador ia para as duas.
+    words = [_w(200, 87, NIT)] + _cabecalho(230) + [
+        _w(243.9, 55.4, "01/2004"), _w(243.9, 148.0, "240,00"),
+        _w(258.9, 55.4, "01/2004"), _w(258.9, 148.0, "240,00"), _w(258.9, 222.0, "PREM-EXT"),
+    ]
+    p = _parser()
+    p.employment_relationships = [_emp(13, [("01/2004", 240.0, ""), ("01/2004", 240.0, "")])]
+    p._enriquece_indicadores_por_coordenadas(_Pdf(_Page(words)))
+    r1, r2 = p.employment_relationships[0]["Remuneracoes"]
+    assert (r1["Indicadores"], r2["Indicadores"]) == ("", "PREM-EXT")

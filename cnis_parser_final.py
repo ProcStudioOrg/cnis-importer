@@ -4,6 +4,7 @@ Robust text-based parsing with proper handling of all employment types
 """
 
 import pdfplumber
+import collections
 import re
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -142,6 +143,7 @@ _LAYOUT_FAMILIAS = (
     ('_legenda', r'^Competência pode ser passível de complementação,$'),
 )
 _LAYOUT_RE = [(nome, re.compile(rx)) for nome, rx in _LAYOUT_FAMILIAS]
+_VALOR_US_RE = re.compile(r'(?<![\d/])\d{2}/\d{4} \d{1,3}(?:,\d{3})*\.\d{2}(?![\d,])')
 
 
 def _layout_do_texto(linhas: List[str]) -> Dict:
@@ -157,6 +159,10 @@ def _layout_do_texto(linhas: List[str]) -> Dict:
                 desconhecidos.append(linha[:160])
         elif not nome.startswith('_'):
             familias.add(nome)
+    # Número no formato americano ("01/2010 1,187.72"): o leitor aceita, mas
+    # o alerta de deriva precisa ver que o PDF não é o padrão do INSS.
+    if any(_VALOR_US_RE.search(linha) for linha in linhas):
+        familias.add('valores:formato_us')
     return {'familias': sorted(familias), 'cabecalhos_desconhecidos': desconhecidos[:20]}
 
 
@@ -185,6 +191,7 @@ class CNISParserFinal:
             self.parse_validation = self._validate_page_completeness(pages_text)
             self._extract_personal_info(full_text)
             self._extract_employment_relationships(full_text)
+            self._remove_vinculo_repetido_na_quebra()
             self.parse_validation['layout'] = _layout_do_texto(full_text.split('\n'))
             self._valida_sequencia_de_vinculos()
 
@@ -222,6 +229,25 @@ class CNISParserFinal:
             'employment_relationships': self.employment_relationships,
             'parse_validation': getattr(self, 'parse_validation', None),
         }
+
+    def _remove_vinculo_repetido_na_quebra(self) -> None:
+        """O INSS reimprime a linha do vínculo no topo da página seguinte
+        quando ela cai no pé da anterior (visto num benefício INDEFERIDO sem
+        datas). Duas entradas seguidas com o mesmo Seq. e o mesmo cabeçalho são
+        uma só: a repetida sairia como vínculo extra na planilha."""
+        def cabecalho(e):
+            return {k: v for k, v in e.get('Data', {}).items() if k != 'Indicadores'}
+        unicos = []
+        for e in self.employment_relationships:
+            ant = unicos[-1] if unicos else None
+            if ant and ant.get('sequence') == e.get('sequence') and cabecalho(ant) == cabecalho(e):
+                ant['Remuneracoes'] = ant.get('Remuneracoes', []) + e.get('Remuneracoes', [])
+                ind = e['Data'].get('Indicadores')
+                if ind:
+                    ant['Data']['Indicadores'] = _merge_indicadores(ant['Data'].get('Indicadores', ''), ind)
+                continue
+            unicos.append(e)
+        self.employment_relationships = unicos
 
     def _valida_sequencia_de_vinculos(self) -> None:
         """O CNIS numera os vínculos 1..N sem buraco. Seq. que falta na saída
@@ -523,22 +549,29 @@ class CNISParserFinal:
                     else:
                         origem_vinculo.append(part)
 
-                # Collect type words (stop at dates)
+                # Collect type words (stop at the first date or indicator
+                # AFTER the type starts). No layout 2019-2021 as datas vêm
+                # antes do tipo ("... 01/04/2003 31/12/2017 Contribuinte
+                # Individual"): parar em `data_inicio` já preenchida perdia o
+                # tipo inteiro.
                 tipo_parts = []
+                tipo_aberto = True
                 remaining_parts = parts[tipo_found_at:]
                 for part in remaining_parts:
                     if re.match(r'\d{2}/\d{2}/\d{4}', part):
+                        tipo_aberto = False
                         if not data_inicio:
                             data_inicio = part
                         elif not data_fim:
                             data_fim = part
                     elif re.match(r'\d{2}/\d{4}$', part):
+                        tipo_aberto = False
                         ultima_remu = part
-                    elif not data_inicio:
-                        # Still collecting type before any date appears
-                        tipo_parts.append(part)
                     elif _eh_indicador(part.strip('.,;')):
+                        tipo_aberto = False
                         indicadores = _merge_indicadores(indicadores, part.strip('.,;'))
+                    elif tipo_aberto and part != '*':
+                        tipo_parts.append(part)
 
                 tipo_filiado = ' '.join(tipo_parts)
             else:
@@ -596,6 +629,13 @@ class CNISParserFinal:
                         tipo_filiado = tipo_filiado + ' Individual'
                     elif next_line.startswith('Matrícula'):
                         pass  # Skip matrícula header line
+                    elif rest_of_line.rstrip().endswith(',') and next_line.split() and all(
+                            _eh_indicador(t.strip(',;')) for t in next_line.split()):
+                        # Célula "Indicadores" do cabeçalho quebrada em 2 linhas
+                        # ("PEXT, PADM-EMPR," / "PRES-EMPR"): antes a segunda
+                        # linha entrava no nome do empregador.
+                        indicadores = _merge_indicadores(
+                            indicadores, ' '.join(t.strip(',;') for t in next_line.split()))
                     elif next_line.startswith('Indicadores:'):
                         ind_match = re.search(r'Indicadores:\s*(.+)', next_line)
                         if ind_match:
@@ -787,6 +827,11 @@ class CNISParserFinal:
         # vazava para a outra.
         seq_map = {}
         state = {'seq': None}
+        # n-ésima linha com a mesma (seq, competência, valor): no quadro de
+        # contratantes do contribuinte individual a mesma competência repete
+        # com o mesmo valor para tomadores diferentes, e o indicador de uma
+        # linha (ex.: PREM-EXT) vazava para todas.
+        ocorrencias = collections.Counter()
         # Cabeçalhos de vínculo quebram em linhas visuais imprevisíveis, então
         # o número do Seq. não é confiável por coordenadas. Em vez disso, cada
         # palavra com formato de NIT marca um novo vínculo: a k-ésima
@@ -807,7 +852,7 @@ class CNISParserFinal:
         # ind_x[g] = x0 do header "Indicadores". A banda de indicadores do
         # grupo g vai de ind_x[g] até comp_x[g+1] (ou a borda da página).
         comp_xs, ind_bands = [], []
-        anchors = []  # (top, grupo, competencia, valor)
+        anchors = []  # (top, grupo, competencia, valor, n-ésima ocorrência)
         frags = []    # (top, grupo, x0, texto)
 
         def flush(fim_de_pagina=False):
@@ -876,7 +921,7 @@ class CNISParserFinal:
                     tokens = _coleta_indicadores(re.split(r'[,\s]+', texto))
                     if state['seq'] is None:
                         continue
-                    key = (state['seq'], alvo[2], alvo[3])
+                    key = (state['seq'], alvo[2], alvo[3], alvo[4])
                     if tokens:
                         seq_map[key] = _merge_indicadores(seq_map.get(key, ''), tokens)
                     if fim_de_pagina and textos[-1].endswith(('-', ',')) and (c_ini, c_fim, textos) == tuple(celulas[-1]):
@@ -961,7 +1006,10 @@ class CNISParserFinal:
                             # direita da competência (Remuneração; nas tabelas
                             # de recolhimento vem Data Pgto. antes e o valor é
                             # o último antes do próximo campo, ver _valor_da_linha).
-                            anchors.append((top, g, w['text'], self._valor_da_linha(ws[wi + 1:])))
+                            valor = self._valor_da_linha(ws[wi + 1:])
+                            n = ocorrencias[(state['seq'], w['text'], valor)]
+                            ocorrencias[(state['seq'], w['text'], valor)] += 1
+                            anchors.append((top, g, w['text'], valor, n))
                     elif frag_re.match(w['text']):
                         g = next((gi for gi, (x0, x1) in enumerate(ind_bands)
                                   if x0 <= w['x0'] < x1), None)
@@ -973,11 +1021,24 @@ class CNISParserFinal:
             return
         for emp in self.employment_relationships:
             seq = emp.get('sequence')
+            vistas = collections.Counter()
             for remu in emp.get('Remuneracoes', []):
-                extra = seq_map.get((seq, remu.get('Competencia'), remu.get('Remuneracao')))
+                base = (seq, remu.get('Competencia'), remu.get('Remuneracao'))
+                n = vistas[base]
+                vistas[base] += 1
+                extra = seq_map.get(base + (n,))
                 if extra:
                     remu['Indicadores'] = _merge_indicadores(
                         remu.get('Indicadores', ''), extra)
+            for base, total in vistas.items():
+                if total > 1 and ocorrencias[base] != total:
+                    # Linhas repetidas que as duas passadas contaram diferente:
+                    # o indicador pode ter ido para a linha errada.
+                    self.parse_validation.setdefault('warnings', []).append(
+                        f"Competência {base[1]} do vínculo {seq} aparece {total} vezes com o mesmo valor; "
+                        f"confira os indicadores dessas linhas no extrato.")
+                    self.parse_validation['linhas_repetidas_divergentes'] = \
+                        self.parse_validation.get('linhas_repetidas_divergentes', 0) + 1
 
     def _valor_da_linha(self, ws_direita) -> Optional[float]:
         """Remuneração (ou Salário Contribuição) da célula que começa numa
@@ -1180,7 +1241,15 @@ class CNISParserFinal:
         if not value:
             return None
         try:
-            cleaned = str(value).strip().replace('.', '').replace(',', '.')
+            texto = str(value).strip()
+            # CNIS salvo de navegador em inglês sai com número americano
+            # ("1,187.72", "408.40"). Valor do CNIS sempre tem centavos: o
+            # último separador seguido de 2 dígitos é o decimal. "1.187,72" e
+            # "1.187" (milhar sem centavos) continuam no formato brasileiro.
+            if texto.rfind('.') > texto.rfind(',') and re.search(r'\.\d{2}$', texto):
+                cleaned = texto.replace(',', '')
+            else:
+                cleaned = texto.replace('.', '').replace(',', '.')
             return float(cleaned)
         except:
             return None
