@@ -141,3 +141,14 @@ o resto do ecossistema ProcStudio já faz (`secure_compare` no padrão DJEN).
 - **Não construir fila.** Com 4 workers a ~1,5 s/parse dá ~9 mil parses/hora. O volume real
   não chega perto disso.
 - **Não adicionar OCR aqui.** CNIS do Meu INSS é nativo. CNIS escaneado é caso do ingester.
+
+---
+
+## Achados da validação contra o Tramitação (15/12/2026)
+
+- **Extrato simplificado** ("Relações Previdenciárias" sem remunerações): recusamos com
+  `UnsupportedCnisError`; o Tramitação lê os vínculos (datas, sem remuneração). 5 dos 370 CNIS do
+  escritório. Decisão do Bruno: ler os vínculos ou continuar pedindo o extrato completo.
+- **PDF digitalizado / OCR e "Valores Consolidados"**: o Tramitação recusa; nós aceitamos e lemos o
+  que der. Com `seq_faltando`, OCR com vínculo perdido já volta `complete=false`, mas valor lido
+  errado pelo OCR não é detectado.

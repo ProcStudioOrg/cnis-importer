@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
+### Fixed
+- Recolhimento logo depois de um benefício não vira mais benefício.
+- Indicador não vaza para a linha vizinha da mesma competência; células de indicador em várias linhas e cortadas pela quebra de página são reconstruídas (sem pegar cabeçalho/rodapé da página).
+- PDF com caractere corrompido (U+FFFD) no layout: Autônomo, Empresário, Benefício etc. voltam a ser reconhecidos.
+- Autônomo, Empresário / Empregador e Trabalhador Avulso ganham tipo.
+- Vínculo sem "Tipo Filiado" (layout 2019–2021): tipo inferido da Origem, com `Tipo_Inferido=true`.
+
+### Added
+- `cnisValidacao.layout` (famílias de layout reconhecidas e cabeçalhos desconhecidos) e `seq_faltando` (lacuna na numeração dos vínculos marca o parse como incompleto).
+
+Validação completa contra a planilha do Tramitação Inteligente em `agents/rationals/2026-12-15-validacao-tramitacao.md`.
+
 ### Documentação interna
 
 - Piloto de tarefas no terminal com acesso central, wrapper por projeto e consulta do histórico PRC; Linear permanece oficial até o corte coordenado.
