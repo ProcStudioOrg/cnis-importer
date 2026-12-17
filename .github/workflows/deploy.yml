@@ -23,5 +23,6 @@ jobs:
             printf '{"git_sha":"%s","built_at":"%s"}\n' "$SHA" "$BUILT_AT" > .build-info
             /home/brpl/code/cnis-importer/venv/bin/pip install -r requirements.txt --quiet
             sudo systemctl restart cnis_parser
-            sleep 2
-            curl -sf http://127.0.0.1:8001/health || exit 1
+            # O uvicorn leva ~2 s para subir: o curl logo após o restart pegava a porta fechada.
+            for i in $(seq 1 15); do curl -sf http://127.0.0.1:8001/health && exit 0; sleep 2; done
+            exit 1
