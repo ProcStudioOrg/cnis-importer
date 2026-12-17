@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-17
+
+### Fixed
+- CNIS reimpresso dentro de um processo administrativo do INSS (PROCADM) voltava com 0 vínculos. O PDF recortado do processo tem o texto sem o caractere de espaço (as palavras saíam coladas) e traz, no topo de cada página, o carimbo do portal ("Página N de M" e "Anexo ID: n"), que o parser lia como a paginação do CNIS. Detectado o carimbo, o texto é lido pela fração do corpo da fonte (`x_tolerance_ratio`) e as duas linhas do carimbo saem da página.
+- NIT no formato do Portal CNIS (`1.247.566.390-3`) reconhecido junto com o formato `121.59960.98-7`.
+- Cabeçalhos abreviados do Portal CNIS ("Dt. Início", "Compet. ... Salário Contrib.") reconhecidos; as famílias de layout `vinculo:portal_dt_inicio`, `recolhimento:sem_indicadores` e `contribuicao:colunas_abreviadas` entram na lista de cabeçalhos conhecidos.
+
 ## [1.1.0] - 2026-12-15
 
 ### Fixed
