@@ -133,11 +133,14 @@ _LAYOUT_FAMILIAS = (
     ('vinculo:datas_antes_do_tipo', r'^Seq\. NIT Código Emp\. Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Últ\. Remun\. Indicadores$'),
     ('vinculo:cnpj_cei_cpf', r'^Seq\. NIT CNPJ/CEI/CPF Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Últ\. Remun\. Indicadores$'),
     ('vinculo:cod_emp_nb', r'^Seq\. NIT Código Emp\./NB Origem do Vínculo Vínculo Trabalhador Data Início Data Fim Últ\. Remun\. Indicadores$'),
+    ('vinculo:portal_dt_inicio', r'^Seq\. NIT Código Emp\. Origem do Vínculo Matrícula do Tipo Filiado Dt\. Início Dt\. Fim Últ\.$'),
+    ('recolhimento:sem_indicadores', r'^Seq\. NIT Origem do Vínculo Tipo Filiado Vínculo Data Início Data Fim$'),
     ('beneficio', r'^Seq\. NIT NB Origem do Vínculo Espécie Data Início Data Fim Situação$'),
     ('recolhimento:tipo_antes_das_datas', r'^Seq\. NIT Origem do Vínculo Tipo Filiado no Vínculo Data Início Data Fim Indicadores$'),
     ('recolhimento:datas_antes_do_tipo', r'^Seq\. NIT Origem do Vínculo Data Início Data Fim Tipo Filiado no Vínculo Indicadores$'),
     ('remuneracao:colunas', r'^(Competência Remuneração Indicadores ?)+$'),
     ('contribuicao:colunas', r'^(Competência Data Pgto\. Contribuição Salário Contribuição Indicadores ?)+$'),
+    ('contribuicao:colunas_abreviadas', r'^(Compet\. Data Pgto\. Contribuição Salário Contrib\. Indicadores ?)+$'),
     ('ci:contratante', r'^Competência Contrat(\.|\./Cooperat\.) Estabelecimento Tomador Forma Prestação Serviço Remuneração( Indicadores)?$'),
     ('_matricula', r'^Matrícula do Tipo Filiado no$'),
     ('_legenda', r'^Competência pode ser passível de complementação,$'),
@@ -151,7 +154,7 @@ def _layout_do_texto(linhas: List[str]) -> Dict:
     familias, desconhecidos = set(), []
     for bruta in linhas:
         linha = re.sub(r'\s+', ' ', bruta.strip())
-        if not (linha.startswith('Seq.') or linha.startswith('Competência') or linha.startswith('Matrícula do')):
+        if not (linha.startswith(('Seq.', 'Competência', 'Compet. ', 'Matrícula do'))):
             continue
         nome = next((n for n, rx in _LAYOUT_RE if rx.match(linha)), None)
         if nome is None:
@@ -164,6 +167,47 @@ def _layout_do_texto(linhas: List[str]) -> Dict:
     if any(_VALOR_US_RE.search(linha) for linha in linhas):
         familias.add('valores:formato_us')
     return {'familias': sorted(familias), 'cabecalhos_desconhecidos': desconhecidos[:20]}
+
+
+# CNIS reimpresso dentro de um processo administrativo (PROCADM): o portal do
+# processo carimba duas linhas no topo de cada página, "Página N de M" (a
+# numeração do PROCESSO) e "Anexo ID: <n>", acima do "Página n de m" do próprio
+# CNIS. Nessas páginas o texto sai sem o caractere de espaço (a palavra só tem
+# o vão entre as letras), e com `x_tolerance=3` as palavras grudam
+# ("IdentificaçãodoFiliado"). Ver agents/rationals/2026-12-17-cnis-reimpresso-procadm.md.
+_CARIMBO_PAGINA_RE = re.compile(r'^Página\s+\d+\s+de\s+\d+$')
+_CARIMBO_ANEXO_RE = re.compile(r'^Anexo ID:\s*\d+$')
+# Vão que separa palavra em fração do corpo da fonte: o espaço mede ~0,28 em, a
+# folga entre letras do mesmo termo fica abaixo de 0,1 em.
+_REIMPRESSO_X_TOLERANCE_RATIO = 0.15
+
+
+def _tem_carimbo_de_processo(linhas: List[str]) -> bool:
+    """True quando as duas primeiras linhas da página são o carimbo do processo
+    ("Página N de M" seguida de "Anexo ID: n")."""
+    topo = [l.strip() for l in linhas if l.strip()][:2]
+    return (len(topo) == 2 and bool(_CARIMBO_PAGINA_RE.match(topo[0]))
+            and bool(_CARIMBO_ANEXO_RE.match(topo[1])))
+
+
+def _tira_carimbo_de_processo(texto: str) -> str:
+    linhas = texto.split('\n')
+    if not _tem_carimbo_de_processo(linhas):
+        return texto
+    idx = [i for i, l in enumerate(linhas) if l.strip()][:2]
+    return '\n'.join(l for i, l in enumerate(linhas) if i not in idx)
+
+
+def _e_cnis_reimpresso_em_processo(pdf) -> bool:
+    """O PDF é o extrato recortado de um processo administrativo quando alguma
+    página abre com o carimbo do processo. Decide pelo carimbo, nunca pelo
+    resultado da leitura."""
+    for page in pdf.pages:
+        topo = page.crop((0, 0, page.width, min(page.height, 80)), strict=False)
+        if _tem_carimbo_de_processo(
+                (topo.extract_text(x_tolerance_ratio=_REIMPRESSO_X_TOLERANCE_RATIO) or '').split('\n')):
+            return True
+    return False
 
 
 class CNISParserFinal:
@@ -179,8 +223,13 @@ class CNISParserFinal:
         with pdfplumber.open(self.pdf_path) as pdf:
             full_text = ""
             pages_text = []
+            # CNIS reimpresso dentro de processo administrativo: texto sem
+            # espaço e carimbo de paginação do processo (ver o helper acima).
+            self._reimpresso = _e_cnis_reimpresso_em_processo(pdf)
             for page in pdf.pages:
-                t = page.extract_text() or ""  # None on a page that fails OCR/extraction
+                t = page.extract_text(**self._tolerancia_de_texto()) or ""  # None on a page that fails OCR/extraction
+                if self._reimpresso:
+                    t = _tira_carimbo_de_processo(t)
                 # Normaliza acentos (NFC): alguns PDFs trazem ô/ã como caractere
                 # base + marca combinante, o que quebra comparações ("Autônomo").
                 t = unicodedata.normalize('NFC', t)
@@ -229,6 +278,13 @@ class CNISParserFinal:
             'employment_relationships': self.employment_relationships,
             'parse_validation': getattr(self, 'parse_validation', None),
         }
+
+    def _tolerancia_de_texto(self) -> Dict:
+        """Argumentos de extração do pdfplumber: o padrão, salvo no CNIS
+        reimpresso em processo (palavras sem o caractere de espaço)."""
+        if getattr(self, '_reimpresso', False):
+            return {'x_tolerance_ratio': _REIMPRESSO_X_TOLERANCE_RATIO}
+        return {}
 
     def _remove_vinculo_repetido_na_quebra(self) -> None:
         """O INSS reimprime a linha do vínculo no topo da página seguinte
@@ -346,7 +402,7 @@ class CNISParserFinal:
         while i < len(lines):
             line = lines[i]
 
-            match = re.match(r'^(\d+)\s+(\d{3}\.\d{5}\.\d{2}-\d)\s+(.+)', line)
+            match = re.match(r'^(\d+)\s+((?:\d{3}\.\d{5}\.\d{2}-\d|\d\.\d{3}\.\d{3}\.\d{3}-\d))\s+(.+)', line)
             if match:
                 seq_num = int(match.group(1))
                 nit = match.group(2)
@@ -480,7 +536,7 @@ class CNISParserFinal:
         section, new seq row, or boilerplate."""
         if not line or len(line) > 60:
             return False
-        if re.match(r'^\d+\s+\d{3}\.\d{5}', line):
+        if re.match(r'^\d+\s+(?:\d{3}\.\d{5}|\d\.\d{3}\.\d{3}\.\d{3})', line):
             return False
         banned_starts = (
             'Seq.', 'Remunerações', 'Competência', 'Indicadores:', 'Matrícula',
@@ -644,7 +700,7 @@ class CNISParserFinal:
                     elif not next_line.startswith('Seq.') and not next_line.startswith('Remunerações') \
                          and not next_line.startswith('Competência') \
                          and not next_line.startswith('Contribuições') \
-                         and not re.match(r'^\d+\s+\d{3}\.\d{5}', next_line) \
+                         and not re.match(r'^\d+\s+(?:\d{3}\.\d{5}|\d\.\d{3}\.\d{3}\.\d{3})', next_line) \
                          and not next_line.startswith('O INSS') \
                          and not next_line.startswith('Página'):
                         # Company name continuation (e.g. "S.A.", "FALIDO", "LTDA")
@@ -767,7 +823,7 @@ class CNISParserFinal:
         while i < len(lines):
             line = lines[i]
             
-            if re.match(r'^\d+\s+\d{3}\.\d{5}\.\d{2}-\d', line):
+            if re.match(r'^\d+\s+(?:\d{3}\.\d{5}\.\d{2}-\d|\d\.\d{3}\.\d{3}\.\d{3}-\d)', line):
                 return i
             
             if 'Remunerações' in line:
@@ -783,8 +839,10 @@ class CNISParserFinal:
                 i += 1
                 continue
             
-            if 'Competência' in line:
-                if 'Salário Contribuição' in line:
+            # "Compet. ... Salário Contrib." é o mesmo quadro de contribuições
+            # com o cabeçalho abreviado que o Portal CNIS imprime.
+            if 'Competência' in line or line.startswith('Compet. '):
+                if 'Salário Contribuição' in line or 'Salário Contrib.' in line:
                     i = self._parse_facultativo_table(employment, lines, i)
                 elif 'Contrat./Cooperat.' in line or 'Estabelecimento' in line:
                     i = self._parse_contribuinte_individual_table(employment, lines, i)
@@ -820,7 +878,7 @@ class CNISParserFinal:
         pela passada textual)."""
         comp_re = re.compile(r'^\d{2}/\d{4}$')
         frag_re = re.compile(r'^[A-Z][A-Z0-9\-,()]*,?$')
-        nit_re = re.compile(r'^\d{3}\.\d{5}\.\d{2}-\d$')
+        nit_re = re.compile(r'^(?:\d{3}\.\d{5}\.\d{2}-\d|\d\.\d{3}\.\d{3}\.\d{3}-\d)$')
         # (seq, competencia, valor) -> 'IND1 IND2'. O valor entra na chave
         # porque uma competência pode ter duas linhas (ex.: salário + parcela
         # de acordo coletivo com IREM-ACD): sem ele o indicador de uma linha
@@ -939,7 +997,7 @@ class CNISParserFinal:
 
         for page in pdf.pages:
             try:
-                words = page.extract_words()
+                words = page.extract_words(**self._tolerancia_de_texto())
             except Exception:
                 continue
             # agrupa palavras em linhas visuais (tolerância de 3pt no top)
@@ -1058,7 +1116,7 @@ class CNISParserFinal:
         while i < len(lines):
             line = lines[i]
 
-            if re.match(r'^\d+\s+\d{3}\.\d{5}', line) or 'Seq.' in line:
+            if re.match(r'^\d+\s+(?:\d{3}\.\d{5}|\d\.\d{3}\.\d{3}\.\d{3})', line) or 'Seq.' in line:
                 return i
 
             if line.startswith('Matrícula'):
@@ -1095,7 +1153,7 @@ class CNISParserFinal:
         while i < len(lines):
             line = lines[i]
             
-            if re.match(r'^\d+\s+\d{3}\.\d{5}', line) or 'Seq.' in line:
+            if re.match(r'^\d+\s+(?:\d{3}\.\d{5}|\d\.\d{3}\.\d{3}\.\d{3})', line) or 'Seq.' in line:
                 return i
 
             if line.startswith('Matrícula'):
@@ -1126,7 +1184,7 @@ class CNISParserFinal:
         while i < len(lines):
             line = lines[i]
             
-            if re.match(r'^\d+\s+\d{3}\.\d{5}', line) or 'Seq.' in line:
+            if re.match(r'^\d+\s+(?:\d{3}\.\d{5}|\d\.\d{3}\.\d{3}\.\d{3})', line) or 'Seq.' in line:
                 return i
 
             if line.startswith('Matrícula'):
@@ -1178,7 +1236,7 @@ class CNISParserFinal:
         while j < n:
             stripped = lines[j].strip()
             # Real boundary: next vínculo sequence header -> stop here.
-            if re.match(r'^\d+\s+\d{3}\.\d{5}\.\d{2}-\d', lines[j]):
+            if re.match(r'^\d+\s+(?:\d{3}\.\d{5}\.\d{2}-\d|\d\.\d{3}\.\d{3}\.\d{3}-\d)', lines[j]):
                 return j
             # Table resumes at a competência row (MM/YYYY ...).
             if re.match(r'\d{2}/\d{4}', stripped[:7]):
